@@ -1,0 +1,12 @@
+{
+  "id": "{64D15716-1E3C-4196-B7AB-180BFCB2E8BF}",
+  "author": "FACE GmbH",
+  "name": "NewHank Stream IT",
+  "url": "https://github.com/JLDFACE/Symcon-NewHankStreamIT",
+  "compatibility": {
+    "version": "7.0"
+  },
+  "version": "1.0",
+  "build": 1,
+  "date": 20260704
+}

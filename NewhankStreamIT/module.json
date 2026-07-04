@@ -1,0 +1,11 @@
+{
+  "id": "{874D0EBE-1C00-4CB7-AED6-2A1DE1750A55}",
+  "name": "NewHank Stream IT",
+  "type": 3,
+  "vendor": "Newhank",
+  "aliases": ["NewHank Stream IT 3", "Stream IT"],
+  "parentRequirements": [],
+  "childRequirements": [],
+  "implemented": [],
+  "prefix": "NHSIT"
+}
