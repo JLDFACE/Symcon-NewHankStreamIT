@@ -29,7 +29,7 @@ IP-Symcon Modul (PHP) zur Steuerung des **NewHank Stream IT** Streaming-Vorverst
 | `getbthistory` | Gekoppelte BT-Geräte | `{"num":0,"scan_status":0}` |
 | `startbtdiscovery:<sek>` + `getbtdiscoveryresult` | BT-Umgebungsscan (Sender-Rolle) | `OK` / JSON |
 | `getbtpairstatus` | Pairing-Ergebnis | `{"result":0}` |
-| `setDeviceName:<name>` | Gerätename (gilt für BT-Broadcast, AirPlay, 4STREAM) | `OK` |
+| `setDeviceName:<name>` | Gerätename für UPnP/DLNA, AirPlay, 4STREAM — **nicht** für Bluetooth | `OK` |
 | `checkUserLogin:admin:<pw>` | Login der Weboberfläche (für API **nicht** nötig) | `OK` |
 
 **Nicht unterstützt** auf FW 4.6: `getPresetInfo` (→ `unknown command`),
@@ -38,16 +38,116 @@ Ebenfalls unbekannt: `setbtpair:*`, `getbtname`, `btdisconnect` und alle
 camelCase-BT-Varianten — der BT-Befehlssatz ist klein geschrieben (`getbt...`).
 Die Bedeutung der Zahlenwerte in `getbtstatus` ist undokumentiert.
 
-## Live-Testergebnisse (2026-07-04, ohne BT-Gegenstelle)
+## Der Bluetooth-Name ist "Stream IT 3" und NICHT änderbar
 
-- **`setDeviceName` wirkt sofort:** `DeviceName` und `GroupName` ändern sich
-  ohne Neustart (getestet: Umbenennen + Zurücksetzen). Nur die WLAN-AP-`ssid`
-  behält den alten Wert bis zum Reboot. Ob der BT-Broadcast-Name sofort oder
-  erst nach Reconnect sichtbar wird → mit Handy testen.
+**Gemessen am 2026-08-03 per klassischem BT-Inquiry-Scan** (`blueutil
+--inquiry`), nicht hergeleitet. Das Gerät sendet als BT-Name den fest
+einprogrammierten Produktnamen **`Stream IT 3`** — weder den `DeviceName`
+(`FACEBT`) noch den Werksnamen aus `ssid` (`STREAMIT3_D397`).
+
+Ausgeschlossene Wege, alle am Gerät getestet:
+
+- `setDeviceName` (HTTP) ändert nur `DeviceName`/`GroupName` → BT bleibt
+  `Stream IT 3`.
+- `NAM:<hex>` über den RAKOIT-UART-Kanal setzt denselben Namen, quittiert mit
+  `AXX+NAM+SET…` → BT bleibt `Stream IT 3`.
+- **Auch nach Reboot nicht.** Testablauf: `NAM` auf `FACEBTTEST` gesetzt,
+  gegengelesen (UART + HTTP), Reboot, Pairing ausgelöst, Scan → weiterhin
+  `Stream IT 3`. Damit gilt Arylics Doku-Aussage „the bluetooth device name
+  follows the name set on the APP and takes effect when the device next boots"
+  für diese NewHank-Firmware **nicht**.
+- Kein BT-Namensbefehl vorhanden: `getbtname`, `getBTName`, `getbtdevicename`,
+  `getbtlocalname`, `getbtinfo`, `getbtconfig`, `getBtDeviceName` → alle
+  `unknown command`. Über RAKOIT ebenfalls nichts (siehe Kommandoliste unten).
+- Die Weboberfläche des Herstellers kennt selbst nur `setDeviceName:` — im
+  gesamten Web-UI-JavaScript taucht kein BT-Namensbefehl auf.
+
+Ungeprüft bleibt nur die 4STREAM-App. Da sie über dieselbe API arbeitet, ist
+dort kaum etwas anderes zu erwarten.
+
+## RAKOIT / UART-Passthrough über TCP 8899 (zweiter Steuerkanal)
+
+Neben der HTTP-API spricht das Gerät die Arylic-TCP-API. **Rahmenformat:**
+
+```
+18 96 18 20 | len(4, LE) | Prüfsumme(4, LE) | 8× 00 | Payload
+```
+
+Prüfsumme = Summe aller Payload-Bytes. Payload:
+`MCU+PAS+RAKOIT:<befehl>&` — **über TCP ersetzt `&` das `;` der UART-Doku**
+(mit `;` kommt `ERR:INVALID`). Ohne den Binärheader antwortet das Gerät gar
+nicht. Auf dem Socket laufen zusätzlich unaufgeforderte Statusmeldungen
+(`AXX+VOL+045`, `AXX+PLM+041`, …) — beim Lesen herausfiltern.
+
+Von dieser Firmware unterstützt (abgetastet):
+
+| Befehl | Antwort am Gerät | Bedeutung |
+|---|---|---|
+| `NAM` / `NAM:<hex>` | `NAM:464143454254` | Gerätename, hex-UTF-8 (= `setDeviceName`) |
+| `BTC` / `BTC:0` / `BTC:1` | `BTC:0` | **Echter BT-Verbindungsstatus**, trennen/verbinden |
+| `SRC` | `SRC:BT` | aktive Quelle |
+| `LST` | `LST:BT,LINE-IN,USB,OPT,NET` | verfügbare Quellen |
+| `STA` | `STA:BT,0,100,0,0,1,1,0,0,0` | Sammelstatus |
+| `VOL` | `VOL:100` | Lautstärke |
+| `VER` | `VER:2-88e9ccca-8` | MCU-Version |
+| `COD` / `COE` | `COD:0000` / `COE:0` | BT-PIN und PIN-Schutz (COE rebootet!) |
+| `SYS` | `SYS:ON` | Systemzustand (`SYS:REBOOT` etc.) |
+
+Nicht unterstützt: `DEF`, `BTM` (→ `ERR:INVALID`) sowie sämtliche geratenen
+BT-Namensbefehle (keine Antwort).
+
+**Warum das wichtig ist:** `BTC` ist der einzige belastbare
+BT-Verbindungsindikator — `getbtstatus` liefert konstant
+`{"status":6,"server":8}`, egal ob ein Client spielt oder nicht. Das Modul
+nutzt `BTC` für die Variable `BTConnected` sowie für `DisconnectBT()` /
+`ReconnectBT()`; über HTTP gibt es kein Trennen.
+
+## Pairing anstoßen — teilweise geklärt, NICHT zuverlässig reproduzierbar
+
+Messreihe vom 2026-08-03 per `blueutil --inquiry`. Der BT-Name `Stream IT 3`
+wurde **zweimal** im Scan gesehen, beide Male direkt nach `MCUKeyBtPair` —
+und danach in **acht** weiteren Versuchen kein einziges Mal mehr:
+
+| Situation | `MCUKeyBtPair` | Ergebnis |
+|---|---|---|
+| Handy verbunden, spielt (mode 41) | nein | unsichtbar |
+| Handy verbunden, spielt | ja | **sichtbar** |
+| nach Reboot, Handy noch gekoppelt | ja | **sichtbar** |
+| kein Client (`BTC:0`) | ja | unsichtbar |
+| kein Client, Quellenwechsel line-in→BT | nein | unsichtbar |
+| kein Client, Quellenwechsel + Pairing | ja | unsichtbar |
+| direkt nach Reboot, kein Client | nein | unsichtbar |
+| direkt nach Reboot, kein Client | ja | unsichtbar |
+
+**Arbeitshypothese:** `MCUKeyBtPair` verhält sich wie die Pairing-Taste am
+Gerät — sie trennt einen verbundenen Client und öffnet dabei ein
+Sichtbarkeitsfenster. Ohne verbundenen Client passiert offenbar nichts, und
+das Gerät wirbt dann von sich aus nicht. Das erklärt alle acht Messungen,
+ist aber **nicht bewiesen** — die Gegenprobe mit einem echten Handy fehlt.
+
+`getbtstatus` bleibt über alle Zustände hinweg `{"status":6,"server":8}` und
+hilft hier nicht; `BTC` unterscheidet nur verbunden/getrennt, nicht
+sichtbar/unsichtbar.
+
+`StartBTPairing()` im Modul setzt genau diese Reihenfolge um (Quelle auf BT →
+Client trennen → `MCUKeyBtPair`). **Offener Punkt:** mit einem Handy in
+Reichweite gegenprüfen, ob der Button dann verlässlich koppelbar macht.
+
+## Netzwerk: mDNS statt fester IP
+
+Das Gerät hängt an DHCP (`eth_dhcp=1`) und hat die IP bereits mehrfach
+gewechselt (.108 → .104 → .108). Als `Host` gehört deshalb der mDNS-Name
+`STREAMIT3_D397.local` in die Konfiguration — die HTTP-API antwortet darüber
+verifiziert. Zusätzlich eine DHCP-Reservierung am Router setzen.
+
+## Live-Testergebnisse (2026-07-04, ohne BT-Gegenstelle)
 - **`MCUKeyBtPair`:** wird mit `OK` quittiert, `getbtstatus` bleibt aber bei
-  `{"status":6,"server":8}` (Idle im BT-Modus, kein Client). Vermutlich ist
-  das Gerät ohne verbundenen Client ohnehin sichtbar/koppelbar; Wirkung mit
-  verbundenem Handy testen (erwartet: trennt Client / öffnet Pairing).
+  `{"status":6,"server":8}`. Die frühere Deutung „Idle, kein Client" ist
+  **falsch** (korrigiert 2026-08-03): der Wert ist identisch, während BT-Audio
+  aktiv abgespielt wird (`mode=41`) und während AirPlay läuft (`mode=1`).
+  `getbtstatus` taugt damit nicht als Verbindungsindikator; ebenso liefert
+  `getbthistory` konstant `num: 0`, auch bei verbundenem Client. Die aktive
+  Quelle ist zuverlässig nur über `mode` aus `getPlayerStatus` zu erkennen.
 - **`startbtdiscovery:10`:** Scan läuft (`scan_status:1`), fand aber 0 Geräte
   (keine sichtbare BT-Gegenstelle in Reichweite). `scan_status` blieb auch
   18 s nach Start auf 1 — Ende-Kennung unklar. Sender-Rolle (`connectbta:?`)
@@ -58,6 +158,12 @@ Die Bedeutung der Zahlenwerte in `getbtstatus` ist undokumentiert.
 - **Title/Artist/Album** in `getPlayerStatus` sind **hex-kodiertes UTF-8**
   (`556E6B6E6F776E` = "Unknown") → `DecodeHexString()` in module.php
 - **Lautstärke ist pro Quelle getrennt** (Bluetooth und Netzwerk haben eigene Pegel)
+- **`status: "play"` ist im BT-Modus ein Phantomwert** (2026-08-04 gemessen):
+  ohne verbundenen Client meldet `getPlayerStatus` trotzdem `status=play`,
+  `mode=41` — aber `curpos=0`, `totlen=0`, `Title=Unknown`. Die Variable
+  „Status" zeigt dann fälschlich „Wiedergabe". Belastbar ist nur `BTC` über
+  RAKOIT (→ Variable „Bluetooth verbunden"); notfalls zusätzlich prüfen, ob
+  `curpos` über zwei Polls wächst.
 - **mode-Werte:** 1=AirPlay, 2=DLNA, 10=Netzwerk, 11=USB, 31=Spotify,
   40=Line-In, 41=Bluetooth, 43=Optical, 99=Multiroom-Slave
 - `curpos`/`totlen` in Millisekunden
@@ -72,6 +178,11 @@ Identisch zu Symcon-NewHankBT — siehe dortiges CLAUDE.md:
 - Timer-Callbacks über Prefix-Funktion (`NHSIT_Poll($_IPS["TARGET"]);`)
 - `RequestAction()` als zentraler UI-Handler
 - Burst-Polling nach User-Aktion (500 ms × 6, Bose SourceSelector Pattern)
+- **`TestCenter` in `form.json` ist KEIN Container.** Es kennt nur `type`,
+  `name`, `caption`, `enabled`, `visible` und rendert automatisch alle
+  schaltbaren Statusvariablen. `items` und `onClick` werden ignoriert.
+  Eingabefeld + Button gehören in ein `RowLayout`; der Feldwert steht im
+  `onClick` als `$Feldname` zur Verfügung.
 - PHP 7 Syntax (SymBox-kompatibel), explizite Casts, `KR_READY`-Check
 
 ## Dateistruktur

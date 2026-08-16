@@ -16,6 +16,9 @@ declare(strict_types=1);
  *
  * Hinweis: Title/Artist/Album in getPlayerStatus sind hex-kodiert (UTF-8).
  * Hinweis: Die Lautstärke ist pro Quelle (Netzwerk/Bluetooth/…) getrennt.
+ * Hinweis: Das Gerät bezieht seine IP per DHCP. Als Host ist der mDNS-Name
+ *          (z. B. STREAMIT3_D397.local) stabiler als eine feste IP – er folgt
+ *          allerdings dem Werksnamen aus dem ssid-Feld, nicht dem DeviceName.
  *
  * @author  FACE GmbH
  * @version 1.0
@@ -24,7 +27,17 @@ declare(strict_types=1);
 class NewhankStreamIT extends IPSModule
 {
     // ─── HTTP Constants ─────────────────────────────────────────────
-    private const HTTP_TIMEOUT = 3; // seconds
+    private const HTTP_TIMEOUT  = 3;   // seconds
+    private const LOG_THROTTLE  = 300; // s – Mindestabstand zwischen Fehlermeldungen
+
+    // ─── RAKOIT / UART-Passthrough (TCP) ────────────────────────────
+    // Zweiter Steuerkanal neben der HTTP-API, am Gerät verifiziert.
+    // Rahmen: 18 96 18 20 | len(4, LE) | Prüfsumme(4, LE) | 8× 00 | Payload
+    // Payload: "MCU+PAS+RAKOIT:<befehl>&" – über TCP ersetzt '&' das ';'
+    // der UART-Doku. Liefert u. a. BTC = echter BT-Verbindungsstatus.
+    private const UART_PORT    = 8899;
+    private const UART_TIMEOUT = 3;
+    private const UART_MAGIC   = "\x18\x96\x18\x20";
 
     // ─── Player Commands (Linkplay HTTP API) ────────────────────────
     private const CMD_PLAYER_STATUS = 'getPlayerStatus';
@@ -105,6 +118,8 @@ class NewhankStreamIT extends IPSModule
         $this->EnsureProfiles();
 
         // ── Variables ───────────────────────────────────────────
+        $this->RegisterVariableBoolean('Online', 'Online', $this->GetProfileName('Online'), 5);
+
         $this->RegisterVariableInteger('Status', 'Status', $this->GetProfileName('Status'), 10);
 
         $this->RegisterVariableInteger('Transport', 'Transport', $this->GetProfileName('Transport'), 20);
@@ -131,6 +146,8 @@ class NewhankStreamIT extends IPSModule
         $this->RegisterVariableInteger('BTPair', 'Bluetooth-Pairing', $this->GetProfileName('BTPair'), 110);
         $this->EnableAction('BTPair');
 
+        $this->RegisterVariableBoolean('BTConnected', 'Bluetooth verbunden', $this->GetProfileName('BTConn'), 115);
+
         $this->RegisterVariableString('DeviceName', 'Gerätename', '', 120);
         $this->EnableAction('DeviceName');
     }
@@ -142,7 +159,7 @@ class NewhankStreamIT extends IPSModule
         $host = trim($this->ReadPropertyString('Host'));
 
         if ($host === '') {
-            $this->SetStatus(self::STATUS_NO_HOST);
+            $this->SetDeviceStatus(self::STATUS_NO_HOST);
             $this->SetTimerInterval('PollTimer', 0);
             $this->SetTimerInterval('BurstTimer', 0);
             return;
@@ -180,19 +197,30 @@ class NewhankStreamIT extends IPSModule
     {
         $resp = $this->SendCommand(self::CMD_PLAYER_STATUS);
         if ($resp === false) {
-            $this->SetStatus(self::STATUS_COMM_ERROR);
+            $this->SetDeviceStatus(self::STATUS_COMM_ERROR);
             return;
         }
 
         $data = json_decode($resp, true);
         if (!is_array($data)) {
             $this->SendDebug(__FUNCTION__, 'Invalid JSON: ' . $resp, 0);
-            $this->SetStatus(self::STATUS_COMM_ERROR);
+            $this->SetDeviceStatus(self::STATUS_COMM_ERROR);
             return;
         }
 
-        $this->SetStatus(self::STATUS_OK);
+        $this->SetDeviceStatus(self::STATUS_OK);
         $this->ParsePlayerStatus($data);
+
+        // BT-Verbindungsstatus nur abfragen, wenn Bluetooth die aktive Quelle
+        // ist – sonst kostet der TCP-Roundtrip bei jedem Poll unnötig Zeit.
+        if ((int)($data['mode'] ?? -1) === 41) {
+            $bt = $this->IsBTConnected();
+            if ($bt !== null) {
+                $this->SetValueIfChanged('BTConnected', $bt);
+            }
+        } else {
+            $this->SetValueIfChanged('BTConnected', false);
+        }
     }
 
     /**
@@ -305,18 +333,56 @@ class NewhankStreamIT extends IPSModule
     }
 
     /**
-     * Trigger Bluetooth pairing (software equivalent of the pair button).
-     * Verified on STREAMIT3 FW 4.6: MCUKeyBtPair → OK
+     * Stößt das Bluetooth-Pairing an (Software-Äquivalent der Pair-Taste).
+     *
+     * Reihenfolge: Quelle auf Bluetooth → verbundenen Client trennen →
+     * MCUKeyBtPair. Messreihe vom 2026-08-03 (BT-Inquiry-Scan): sichtbar wurde
+     * das Gerät nur dann, wenn beim Auslösen ein Client verbunden war. Ohne
+     * Client blieb es in allen Versuchen unsichtbar – die Pair-Taste scheint
+     * also nur beim Trennen ein Sichtbarkeitsfenster zu öffnen.
+     * Mit echtem Handy noch gegenzuprüfen.
      */
     public function StartBTPairing(): void
     {
+        if ($this->GetSourceMode() !== 'bluetooth') {
+            $this->SendCommand(self::CMD_SWITCHMODE . 'bluetooth');
+            IPS_Sleep(1500);
+        }
+        if ($this->IsBTConnected() === true) {
+            $this->DisconnectBT();
+            IPS_Sleep(800);
+        }
         $this->SendCommand(self::CMD_BT_PAIR);
         $this->StartBurstPolling();
     }
 
     /**
-     * Set the device name. Applies to Bluetooth broadcast name,
-     * AirPlay/DLNA and the 4STREAM app alike.
+     * Trennt den verbundenen Bluetooth-Client (RAKOIT BTC:0).
+     * Über die HTTP-API gibt es dafür keinen Befehl.
+     */
+    public function DisconnectBT(): void
+    {
+        $this->SendUART('BTC:0');
+        $this->StartBurstPolling();
+    }
+
+    /**
+     * Verbindet den zuletzt gekoppelten Bluetooth-Client erneut (RAKOIT BTC:1).
+     */
+    public function ReconnectBT(): void
+    {
+        $this->SendUART('BTC:1');
+        $this->StartBurstPolling();
+    }
+
+    /**
+     * Set the device name (UPnP/DLNA, AirPlay and the 4STREAM app).
+     *
+     * NICHT der Bluetooth-Name: am STREAMIT3 (FW 4.6) verifiziert, dass
+     * setDeviceName nur DeviceName/GroupName ändert. Der Broadcast-Name
+     * (Bluetooth wie auch mDNS) hängt am Werksnamen im ssid-Feld und ist
+     * über die HTTP-API nicht änderbar – alle BT-Namensbefehle
+     * (getbtname, getbtdevicename, getbtlocalname, …) → "unknown command".
      */
     public function SetDeviceName(string $Name): void
     {
@@ -415,6 +481,17 @@ class NewhankStreamIT extends IPSModule
             case self::TRANSPORT_PREV:  $this->PreviousTrack(); break;
             case self::TRANSPORT_NEXT:  $this->NextTrack();     break;
         }
+
+        // Den gedrückten Zustand sofort zurückschreiben. Ohne das bleibt die
+        // Variable auf ihrem alten Wert stehen; ein Auswahl-Control feuert
+        // dann beim erneuten Tippen auf denselben Eintrag keine Aktion mehr
+        // und der Knopf wirkt tot. Prev/Next sind Impulse ohne eigenen
+        // Zustand – die spiegeln wir nicht.
+        if ($Value === self::TRANSPORT_PLAY
+            || $Value === self::TRANSPORT_PAUSE
+            || $Value === self::TRANSPORT_STOP) {
+            $this->SetValueIfChanged('Transport', $Value);
+        }
     }
 
     // ═══════════════════════════════════════════════════════════════
@@ -442,6 +519,17 @@ class NewhankStreamIT extends IPSModule
         $status = (string)($data['status'] ?? '');
         if (isset($statusMap[$status])) {
             $this->SetValueIfChanged('Status', $statusMap[$status]);
+        }
+
+        // Transport dem echten Zustand nachführen, damit das Bedienelement
+        // nicht dauerhaft auf "Play" stehen bleibt.
+        $transportMap = [
+            'play'  => self::TRANSPORT_PLAY,
+            'pause' => self::TRANSPORT_PAUSE,
+            'stop'  => self::TRANSPORT_STOP,
+        ];
+        if (isset($transportMap[$status])) {
+            $this->SetValueIfChanged('Transport', $transportMap[$status]);
         }
 
         // Source (from playback mode)
@@ -545,9 +633,13 @@ class NewhankStreamIT extends IPSModule
 
         if ($response === false) {
             $this->SendDebug('HTTP', 'Request failed: ' . $error, 0);
-            $this->LogMessage('HTTP request to ' . $host . ' failed: ' . $error, KL_ERROR);
+            $this->LogErrorThrottled('HTTP request to ' . $host . ' failed: ' . $error);
             return false;
         }
+
+        // Antwort erhalten → Kommunikation steht, Fehlerdrosselung zurücksetzen,
+        // damit ein späterer Ausfall sofort wieder protokolliert wird.
+        $this->SetBuffer('LastErrorLog', '0');
 
         $response = trim((string)$response);
         $this->SendDebug('RX', $response, 0);
@@ -558,6 +650,133 @@ class NewhankStreamIT extends IPSModule
         }
 
         return $response;
+    }
+
+    /**
+     * Sendet einen RAKOIT-Befehl über den UART-Passthrough (TCP 8899).
+     *
+     * Anders als die HTTP-API liefert dieser Kanal einen belastbaren
+     * Bluetooth-Verbindungsstatus (BTC) und erlaubt das Trennen des Clients.
+     *
+     * @return string|false Antwort-Payload oder false
+     */
+    private function SendUART(string $message)
+    {
+        $host = trim($this->ReadPropertyString('Host'));
+        if ($host === '') {
+            return false;
+        }
+
+        $payload = 'MCU+PAS+RAKOIT:' . $message . '&';
+        $sum = 0;
+        for ($i = 0, $n = strlen($payload); $i < $n; $i++) {
+            $sum += ord($payload[$i]);
+        }
+        $frame = self::UART_MAGIC
+               . pack('V', strlen($payload))
+               . pack('V', $sum)
+               . str_repeat("\x00", 8)
+               . $payload;
+
+        $this->SendDebug('UART TX', $payload, 0);
+
+        $fp = @fsockopen($host, self::UART_PORT, $errno, $errstr, self::UART_TIMEOUT);
+        if ($fp === false) {
+            $this->SendDebug('UART', 'Connect failed: ' . $errstr, 0);
+            return false;
+        }
+
+        stream_set_timeout($fp, self::UART_TIMEOUT);
+        fwrite($fp, $frame);
+
+        // Auf dem Socket laufen auch unaufgeforderte Statusmeldungen
+        // (AXX+VOL+…) mit – deshalb alle Frames einsammeln und den
+        // passenden heraussuchen.
+        $buf      = '';
+        $deadline = microtime(true) + self::UART_TIMEOUT;
+        while (microtime(true) < $deadline) {
+            $chunk = fread($fp, 1024);
+            if ($chunk === false || $chunk === '') {
+                $meta = stream_get_meta_data($fp);
+                if (!empty($meta['timed_out'])) {
+                    break;
+                }
+                continue;
+            }
+            $buf .= $chunk;
+            if (strpos($buf, 'MCU+PAS+RAKOIT:') !== false) {
+                break;
+            }
+        }
+        fclose($fp);
+
+        $reply = $this->ParseUARTFrames($buf);
+        $this->SendDebug('UART RX', ($reply !== false) ? $reply : '(keine Antwort)', 0);
+        return $reply;
+    }
+
+    /**
+     * Zerlegt den Bytestrom in Frames und liefert die RAKOIT-Antwort.
+     *
+     * @return string|false
+     */
+    private function ParseUARTFrames(string $buf)
+    {
+        $frames = [];
+        $pos    = 0;
+        while (true) {
+            $pos = strpos($buf, self::UART_MAGIC, $pos);
+            if ($pos === false || strlen($buf) < $pos + 20) {
+                break;
+            }
+            $len  = unpack('V', substr($buf, $pos + 4, 4))[1];
+            $body = trim(substr($buf, $pos + 20, $len));
+            if ($body !== '') {
+                $frames[] = $body;
+            }
+            $pos += 20 + $len;
+        }
+        foreach ($frames as $f) {
+            if (strpos($f, 'MCU+PAS+RAKOIT:') === 0) {
+                return $f;
+            }
+        }
+        return empty($frames) ? false : end($frames);
+    }
+
+    /**
+     * Echter Bluetooth-Verbindungsstatus über RAKOIT BTC.
+     * (getbtstatus taugt dafür nicht – der Wert ist konstant.)
+     *
+     * @return bool|null true/false, null wenn nicht ermittelbar
+     */
+    private function IsBTConnected(): ?bool
+    {
+        $resp = $this->SendUART('BTC');
+        if ($resp !== false && preg_match('/BTC:([01])/', $resp, $m) === 1) {
+            return $m[1] === '1';
+        }
+        return null;
+    }
+
+    /**
+     * Aktive Quelle über RAKOIT SRC, übersetzt in die switchmode-Schreibweise.
+     * Leerstring, wenn nicht ermittelbar.
+     */
+    private function GetSourceMode(): string
+    {
+        $resp = $this->SendUART('SRC');
+        if ($resp !== false && preg_match('/SRC:([A-Z-]+)/', $resp, $m) === 1) {
+            $map = [
+                'BT'      => 'bluetooth',
+                'NET'     => 'wifi',
+                'LINE-IN' => 'line-in',
+                'USB'     => 'udisk',
+                'OPT'     => 'optical',
+            ];
+            return $map[$m[1]] ?? '';
+        }
+        return '';
     }
 
     /**
@@ -585,6 +804,22 @@ class NewhankStreamIT extends IPSModule
     // ═══════════════════════════════════════════════════════════════
     //  PRIVATE: Helpers
     // ═══════════════════════════════════════════════════════════════
+
+    /**
+     * Kommunikationsfehler höchstens alle LOG_THROTTLE Sekunden protokollieren.
+     * Ohne Drosselung flutet ein nicht erreichbares Gerät – etwa nach einem
+     * DHCP-IP-Wechsel – das Meldungsprotokoll im Poll-Takt.
+     */
+    private function LogErrorThrottled(string $message): void
+    {
+        $last = (int)$this->GetBuffer('LastErrorLog');
+        $now  = time();
+        if ($last > 0 && ($now - $last) < self::LOG_THROTTLE) {
+            return;
+        }
+        $this->SetBuffer('LastErrorLog', (string)$now);
+        $this->LogMessage($message, KL_ERROR);
+    }
 
     private function StartBurstPolling(): void
     {
@@ -616,8 +851,30 @@ class NewhankStreamIT extends IPSModule
         return 'NHSIT.' . $this->InstanceID . '.' . $suffix;
     }
 
+    /**
+     * Set the instance status and mirror the reachability into the
+     * "Online" variable, damit der Zustand auch in der Visu sichtbar ist
+     * (der InstanceStatus steht nur im Konfigurationsformular).
+     */
+    private function SetDeviceStatus(int $status): void
+    {
+        $this->SetStatus($status);
+
+        if (@IPS_GetObjectIDByIdent('Online', $this->InstanceID) !== false) {
+            $this->SetValueIfChanged('Online', $status === self::STATUS_OK);
+        }
+    }
+
     private function EnsureProfiles(): void
     {
+        $pOnline = $this->GetProfileName('Online');
+        if (!IPS_VariableProfileExists($pOnline)) {
+            IPS_CreateVariableProfile($pOnline, VARIABLETYPE_BOOLEAN);
+            IPS_SetVariableProfileAssociation($pOnline, false, 'Offline', 'Close', 0xFF0000);
+            IPS_SetVariableProfileAssociation($pOnline, true, 'Online', 'Ok', 0x00CC00);
+            IPS_SetVariableProfileIcon($pOnline, 'Network');
+        }
+
         $pStatus = $this->GetProfileName('Status');
         if (!IPS_VariableProfileExists($pStatus)) {
             IPS_CreateVariableProfile($pStatus, VARIABLETYPE_INTEGER);
@@ -663,6 +920,14 @@ class NewhankStreamIT extends IPSModule
             IPS_CreateVariableProfile($pBTPair, VARIABLETYPE_INTEGER);
             IPS_SetVariableProfileAssociation($pBTPair, 0, 'Pairing starten', 'Link', 0x0088FF);
             IPS_SetVariableProfileIcon($pBTPair, 'Mobile');
+        }
+
+        $pBTConn = $this->GetProfileName('BTConn');
+        if (!IPS_VariableProfileExists($pBTConn)) {
+            IPS_CreateVariableProfile($pBTConn, VARIABLETYPE_BOOLEAN);
+            IPS_SetVariableProfileAssociation($pBTConn, false, 'getrennt', '', -1);
+            IPS_SetVariableProfileAssociation($pBTConn, true, 'verbunden', '', 0x0088FF);
+            IPS_SetVariableProfileIcon($pBTConn, 'Mobile');
         }
 
         $pPreset = $this->GetProfileName('Preset');

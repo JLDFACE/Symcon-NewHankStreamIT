@@ -3,103 +3,134 @@
     {
       "type": "ValidationTextBox",
       "name": "Host",
-      "caption": "IP-Adresse",
-      "validate": "^(?:[0-9]{1,3}\\.){3}[0-9]{1,3}$"
+      "caption": "IP-Adresse / Hostname",
+      "validate": "^[A-Za-z0-9_.-]+$"
+    },
+    {
+      "type": "Label",
+      "caption": "Das Gerät bezieht seine IP per DHCP und hat sie im Betrieb bereits mehrfach gewechselt. Stabiler ist der mDNS-Name (z. B. STREAMIT3_D397.local) oder eine DHCP-Reservierung am Router. Achtung: der mDNS-Name folgt dem Werksnamen aus dem ssid-Feld, nicht dem über \"Gerätename\" gesetzten Namen."
     },
     {
       "type": "NumberSpinner",
       "name": "PollInterval",
-      "caption": "Abfrageintervall (Sekunden)",
-      "minimum": 2,
-      "maximum": 300,
+      "caption": "Abfrageintervall (Sekunden, 0 = aus)",
+      "minimum": 0,
+      "maximum": 3600,
       "suffix": "s"
+    },
+    {
+      "type": "Label",
+      "caption": "Werte unter 5 s sind nicht sinnvoll: das HTTP-Timeout liegt bei 3 s, kürzere Intervalle lassen die Abfragen überlappen."
     }
   ],
   "actions": [
     {
       "type": "RowLayout",
       "items": [
+        { "type": "Button", "caption": "Jetzt abfragen", "onClick": "NHSIT_Poll($id);" },
+        { "type": "Button", "caption": "Play",   "onClick": "NHSIT_Play($id);" },
+        { "type": "Button", "caption": "Pause",  "onClick": "NHSIT_Pause($id);" },
+        { "type": "Button", "caption": "Stopp",  "onClick": "NHSIT_Stop($id);" },
+        { "type": "Button", "caption": "Zurück", "onClick": "NHSIT_PreviousTrack($id);" },
+        { "type": "Button", "caption": "Weiter", "onClick": "NHSIT_NextTrack($id);" }
+      ]
+    },
+    {
+      "type": "RowLayout",
+      "items": [
+        { "type": "Button", "caption": "Quelle: Netzwerk",  "onClick": "NHSIT_SelectSource($id, 'wifi');" },
+        { "type": "Button", "caption": "Quelle: Bluetooth", "onClick": "NHSIT_SelectSource($id, 'bluetooth');" },
+        { "type": "Button", "caption": "Quelle: Line-In",   "onClick": "NHSIT_SelectSource($id, 'line-in');" },
+        { "type": "Button", "caption": "Quelle: Optical",   "onClick": "NHSIT_SelectSource($id, 'optical');" },
+        { "type": "Button", "caption": "Quelle: USB",       "onClick": "NHSIT_SelectSource($id, 'udisk');" }
+      ]
+    },
+    {
+      "type": "ExpansionPanel",
+      "caption": "Wiedergabe",
+      "items": [
         {
-          "type": "Button",
-          "caption": "Poll",
-          "onClick": "NHSIT_Poll($id);"
+          "type": "RowLayout",
+          "items": [
+            { "type": "NumberSpinner", "name": "VolumeValue", "caption": "Lautstärke (%)", "minimum": 0, "maximum": 100, "value": 30 },
+            { "type": "Button", "caption": "Setzen", "onClick": "NHSIT_SetVolume($id, $VolumeValue);" }
+          ]
         },
         {
-          "type": "Button",
-          "caption": "Play",
-          "onClick": "NHSIT_Play($id);"
+          "type": "RowLayout",
+          "items": [
+            { "type": "NumberSpinner", "name": "PresetNumber", "caption": "Preset (1-10)", "minimum": 1, "maximum": 10, "value": 1 },
+            { "type": "Button", "caption": "Abspielen", "onClick": "NHSIT_PlayPreset($id, $PresetNumber);" }
+          ]
         },
         {
-          "type": "Button",
-          "caption": "Pause",
-          "onClick": "NHSIT_Pause($id);"
-        },
-        {
-          "type": "Button",
-          "caption": "Stopp",
-          "onClick": "NHSIT_Stop($id);"
-        },
-        {
-          "type": "Button",
-          "caption": "Weiter",
-          "onClick": "NHSIT_NextTrack($id);"
-        },
-        {
-          "type": "Button",
-          "caption": "Zurück",
-          "onClick": "NHSIT_PreviousTrack($id);"
-        },
-        {
-          "type": "Button",
-          "caption": "BT-Pairing starten",
-          "onClick": "NHSIT_StartBTPairing($id);"
+          "type": "RowLayout",
+          "items": [
+            { "type": "ValidationTextBox", "name": "StreamURL", "caption": "Stream-URL (http://...)", "width": "420px" },
+            { "type": "Button", "caption": "Abspielen", "onClick": "NHSIT_PlayURL($id, $StreamURL);" }
+          ]
         }
       ]
     },
     {
-      "type": "TestCenter",
-      "name": "NewDeviceName",
-      "caption": "Gerätename ändern (gilt auch für Bluetooth)",
-      "onClick": "NHSIT_SetDeviceName($id, $NewDeviceName);",
+      "type": "ExpansionPanel",
+      "caption": "Bluetooth",
       "items": [
         {
-          "type": "ValidationTextBox",
-          "name": "NewDeviceName",
-          "caption": "Neuer Name"
+          "type": "Label",
+          "caption": "\"Pairing starten\" schaltet auf die Quelle Bluetooth, trennt einen verbundenen Client und drückt die Pairing-Taste. Messungen vom 2026-08-03: sichtbar wurde das Gerät nur, wenn dabei ein Client verbunden war – ohne verbundenes Handy blieb es unsichtbar. Wenn das Koppeln nicht klappt, hilft ein Reboot bzw. die Taste am Gerät."
+        },
+        {
+          "type": "Label",
+          "caption": "Der Bluetooth-Name ist fest einprogrammiert und lautet \"Stream IT 3\". Er ist weder über die HTTP-API noch über den UART-Kanal änderbar (gemessen per BT-Inquiry-Scan, auch nach Namensänderung + Reboot). \"Gerätename\" unten wirkt nur auf UPnP, AirPlay und die 4STREAM-App."
+        },
+        {
+          "type": "RowLayout",
+          "items": [
+            { "type": "Button", "caption": "Pairing starten", "onClick": "NHSIT_StartBTPairing($id);" },
+            { "type": "Button", "caption": "Client trennen", "onClick": "NHSIT_DisconnectBT($id);" },
+            { "type": "Button", "caption": "Client verbinden", "onClick": "NHSIT_ReconnectBT($id);" },
+            { "type": "Button", "caption": "BT-Status (roh)", "onClick": "echo NHSIT_GetBTStatus($id);" },
+            { "type": "Button", "caption": "Scan-Ergebnis", "onClick": "echo NHSIT_GetBTDiscoveryResult($id);" }
+          ]
+        },
+        {
+          "type": "RowLayout",
+          "items": [
+            { "type": "NumberSpinner", "name": "ScanSeconds", "caption": "Umgebungsscan (Sekunden)", "minimum": 1, "maximum": 30, "value": 10 },
+            { "type": "Button", "caption": "Scan starten", "onClick": "NHSIT_StartBTDiscovery($id, $ScanSeconds);" }
+          ]
         }
       ]
     },
     {
-      "type": "TestCenter",
-      "name": "StreamURL",
-      "caption": "Stream-URL abspielen",
-      "onClick": "NHSIT_PlayURL($id, $StreamURL);",
+      "type": "ExpansionPanel",
+      "caption": "Gerät & Debug",
       "items": [
         {
-          "type": "ValidationTextBox",
-          "name": "StreamURL",
-          "caption": "URL (http://...)"
+          "type": "RowLayout",
+          "items": [
+            { "type": "ValidationTextBox", "name": "NewDeviceName", "caption": "Gerätename (UPnP / AirPlay / 4STREAM – nicht Bluetooth)", "width": "420px" },
+            { "type": "Button", "caption": "Übernehmen", "onClick": "NHSIT_SetDeviceName($id, $NewDeviceName);" }
+          ]
+        },
+        {
+          "type": "RowLayout",
+          "items": [
+            { "type": "ValidationTextBox", "name": "RawCommand", "caption": "Raw-Befehl (httpapi.asp?command=...)", "value": "getPlayerStatus", "width": "420px" },
+            { "type": "Button", "caption": "Senden", "onClick": "echo NHSIT_SendRawCommand($id, $RawCommand);" }
+          ]
         }
       ]
     },
     {
-      "type": "TestCenter",
-      "name": "RawCommand",
-      "caption": "Raw-Befehl senden (httpapi.asp?command=...)",
-      "onClick": "echo NHSIT_SendRawCommand($id, $RawCommand);",
-      "items": [
-        {
-          "type": "ValidationTextBox",
-          "name": "RawCommand",
-          "caption": "Befehl (z.B. getPlayerStatus)"
-        }
-      ]
+      "type": "TestCenter"
     }
   ],
   "status": [
     { "code": 102, "icon": "active",   "caption": "Aktiv" },
     { "code": 104, "icon": "inactive", "caption": "Inaktiv" },
-    { "code": 200, "icon": "error",    "caption": "Keine IP-Adresse konfiguriert" },
+    { "code": 200, "icon": "error",    "caption": "Keine IP-Adresse / kein Hostname konfiguriert" },
     { "code": 201, "icon": "error",    "caption": "Kommunikationsfehler" }
   ]
 }
