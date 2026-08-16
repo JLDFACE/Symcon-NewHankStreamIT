@@ -84,7 +84,7 @@ Von dieser Firmware unterstützt (abgetastet):
 | Befehl | Antwort am Gerät | Bedeutung |
 |---|---|---|
 | `NAM` / `NAM:<hex>` | `NAM:464143454254` | Gerätename, hex-UTF-8 (= `setDeviceName`) |
-| `BTC` / `BTC:0` / `BTC:1` | `BTC:0` | **Echter BT-Verbindungsstatus**, trennen/verbinden |
+| `BTC` / `BTC:0` / `BTC:1` | `BTC:0` | **Als Statusabfrage unbrauchbar** (s. u.); `BTC:0`/`BTC:1` als Befehl ungeprüft |
 | `SRC` | `SRC:BT` | aktive Quelle |
 | `LST` | `LST:BT,LINE-IN,USB,OPT,NET` | verfügbare Quellen |
 | `STA` | `STA:BT,0,100,0,0,1,1,0,0,0` | Sammelstatus |
@@ -96,11 +96,31 @@ Von dieser Firmware unterstützt (abgetastet):
 Nicht unterstützt: `DEF`, `BTM` (→ `ERR:INVALID`) sowie sämtliche geratenen
 BT-Namensbefehle (keine Antwort).
 
-**Warum das wichtig ist:** `BTC` ist der einzige belastbare
-BT-Verbindungsindikator — `getbtstatus` liefert konstant
-`{"status":6,"server":8}`, egal ob ein Client spielt oder nicht. Das Modul
-nutzt `BTC` für die Variable `BTConnected` sowie für `DisconnectBT()` /
-`ReconnectBT()`; über HTTP gibt es kein Trennen.
+**KORREKTUR 2026-08-16: `BTC` taugt NICHT als Verbindungsindikator.** Die
+frühere Aussage („der einzige belastbare BT-Verbindungsstatus") war eine
+Vermutung — sie wurde nie mit einem verbundenen Client gegengeprüft, `BTC`
+antwortete in allen Messungen der 03.08.-Reihe schlicht `0`, weil nie ein
+Client dran hing.
+
+Gegenprobe am 16.08. **mit verbundenem, hörbar spielendem Handy** (verifiziert
+per `setPlayerCmd:mute:1` — der Ton verstummte, es ist also nachweislich
+dieses Gerät): sämtliche Indikatoren sind bitgleich mit dem getrennten
+Zustand.
+
+| Abfrage | ohne Client | mit spielendem Client |
+|---|---|---|
+| RAKOIT `BTC` | `BTC:0` | `BTC:0` |
+| RAKOIT `STA` | `STA:BT,0,100,0,0,1,1,0,0,0` | identisch |
+| `getbtstatus` | `{"status":6,"server":8}` | identisch |
+| `getbthistory` | `num: 0` | identisch |
+| `getPlayerStatus` | `status=play/stop`, `curpos=0` | identisch, `curpos` wächst nie |
+
+**Über HTTP und RAKOIT ist eine BT-Verbindung nicht erkennbar.** Der
+A2DP-Sink-Pfad läuft komplett am Player-Status vorbei. Die Variable
+`BTConnected` aus build 3 zeigt damit dauerhaft „nicht verbunden" und ist
+irreführend. Brauchbar ist stattdessen **UPnP** (siehe nächster Abschnitt).
+`DisconnectBT()`/`ReconnectBT()` bleiben ungeprüft — die Befehlsrichtung von
+`BTC` wurde nie mit einem echten Client getestet.
 
 ## Pairing anstoßen — teilweise geklärt, NICHT zuverlässig reproduzierbar
 
@@ -133,6 +153,46 @@ sichtbar/unsichtbar.
 Client trennen → `MCUKeyBtPair`). **Offener Punkt:** mit einem Handy in
 Reichweite gegenprüfen, ob der Button dann verlässlich koppelbar macht.
 
+## UPnP/AVTransport auf Port 49152 — der ehrliche Kanal (2026-08-16)
+
+Das Gerät bietet neben HTTP und RAKOIT einen **dritten Kanal**, der als
+einziger den echten Wiedergabezustand kennt. `description.xml` unter
+`http://<ip>:49152/description.xml`:
+
+| Service | controlURL |
+|---|---|
+| `AVTransport:1` | `/upnp/control/rendertransport1` |
+| `ConnectionManager:1` | `/upnp/control/renderconnmgr1` |
+| `RenderingControl:1` | `/upnp/control/rendercontrol1` |
+| `wiimu PlayQueue:1` | `/upnp/control/PlayQueue1` |
+| `tencent QPlay:1` | `/upnp/control/QPlay1` |
+
+SOAP-POST auf die controlURL, Header
+`SOAPACTION: "urn:schemas-upnp-org:service:AVTransport:1#<Action>"`,
+`<InstanceID>0</InstanceID>` im Body.
+
+Gemessen bei spielendem BT-Client, **während `getPlayerStatus` gleichzeitig
+`status=stop` meldete**:
+
+| Action | Feld | Wert |
+|---|---|---|
+| `GetTransportInfo` | `CurrentTransportState` | **`PLAYING`** ✔ echter Zustand |
+| `GetMediaInfo` | `CurrentURI` | **`BLUETOOTH`** ✔ aktive Quelle |
+| `GetPositionInfo` | `RelTime` / `TrackDuration` | `00:00:00` (bei BT ohne Wert) |
+| `GetPositionInfo` | `TrackMetaData` | DIDL-Lite-**Gerüst ohne Inhalt** |
+
+**Tracknamen gibt es über Bluetooth nicht** — auch hier nicht. Das
+DIDL-Lite kommt zwar wohlgeformt zurück, enthält aber weder `dc:title` noch
+`upnp:artist`/`upnp:album`, nur leere `song:*`-Felder. Damit sagen **zwei
+unabhängige Kanäle** dasselbe: die Firmware wertet kein AVRCP-Metadatenpaket
+aus. Für Netzwerkquellen (AirPlay/DLNA/Spotify) ist der DIDL-Inhalt noch
+ungetestet — dort füllt schon `getPlayerStatus` Title/Artist.
+
+**Offen:** Ob `CurrentURI=BLUETOOTH` nur die gewählte Quelle spiegelt (wie
+`SRC:BT`) oder tatsächlich einen aktiven Stream, ist ungeprüft — es fehlt die
+Messung mit getrenntem Client. `CurrentTransportState` zusammen mit
+`CurrentURI` ist der aussichtsreichste Ersatz für `BTConnected`.
+
 ## Netzwerk: mDNS statt fester IP
 
 Das Gerät hängt an DHCP (`eth_dhcp=1`) und hat die IP bereits mehrfach
@@ -156,14 +216,20 @@ verifiziert. Zusätzlich eine DHCP-Reservierung am Router setzen.
 ## Wichtige Eigenheiten
 
 - **Title/Artist/Album** in `getPlayerStatus` sind **hex-kodiertes UTF-8**
-  (`556E6B6E6F776E` = "Unknown") → `DecodeHexString()` in module.php
+  (`556E6B6E6F776E` = "Unknown") → `DecodeHexString()` in module.php.
+  **Über Bluetooth bleiben sie immer `Unknown`**, auch bei spielendem Client
+  (16.08. gegengeprüft, ebenso über UPnP) — das Modul macht daraus einen
+  Leerstring, die Variablen sind im BT-Betrieb also grundsätzlich leer.
 - **Lautstärke ist pro Quelle getrennt** (Bluetooth und Netzwerk haben eigene Pegel)
 - **`status: "play"` ist im BT-Modus ein Phantomwert** (2026-08-04 gemessen):
   ohne verbundenen Client meldet `getPlayerStatus` trotzdem `status=play`,
   `mode=41` — aber `curpos=0`, `totlen=0`, `Title=Unknown`. Die Variable
-  „Status" zeigt dann fälschlich „Wiedergabe". Belastbar ist nur `BTC` über
-  RAKOIT (→ Variable „Bluetooth verbunden"); notfalls zusätzlich prüfen, ob
-  `curpos` über zwei Polls wächst.
+  „Status" zeigt dann fälschlich „Wiedergabe". **Umgekehrt genauso:** nach
+  einem `setPlayerCmd:pause` steht dort `stop`, während ein BT-Client hörbar
+  weiterspielt. Der HTTP-Status ist im BT-Modus in **beide** Richtungen
+  wertlos; `curpos` wächst nie. Belastbar ist allein
+  `GetTransportInfo` über UPnP (s. o.) — der frühere Verweis auf `BTC` war
+  falsch.
 - **mode-Werte:** 1=AirPlay, 2=DLNA, 10=Netzwerk, 11=USB, 31=Spotify,
   40=Line-In, 41=Bluetooth, 43=Optical, 99=Multiroom-Slave
 - `curpos`/`totlen` in Millisekunden
